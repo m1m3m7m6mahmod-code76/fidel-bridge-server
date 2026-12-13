@@ -3,34 +3,34 @@ import http from 'node:http';
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Access-Control-Allow-Origin', '*');
 
-  if (req.url.startsWith('/check-firebase')) {
-    const results = {};
+  if (req.url.startsWith('/check-firestore')) {
+    try {
+      const url =
+        'https://firestore.googleapis.com/v1/projects/fidel-d29e1/databases/(default)/documents/products?pageSize=1';
 
-    for (const [name, url] of Object.entries({
-      authentication: 'https://identitytoolkit.googleapis.com/',
-      firestore: 'https://firestore.googleapis.com/'
-    })) {
-      try {
-        const response = await fetch(url, {
-          signal: AbortSignal.timeout(10000)
-        });
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(15000)
+      });
 
-        results[name] = {
-          connected: true,
-          status: response.status
-        };
-      } catch (error) {
-        results[name] = {
-          connected: false,
-          error: error.message
-        };
-      }
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        service: 'Fidel Firestore',
+        httpStatus: response.status,
+        accessible: response.ok,
+        message: response.ok
+          ? 'Firestore read successful'
+          : 'Firestore responded but access needs checking'
+      }));
+
+    } catch (error) {
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        accessible: false,
+        error: error.message
+      }));
     }
 
-    res.writeHead(200);
-    res.end(JSON.stringify(results));
     return;
   }
 
@@ -44,5 +44,5 @@ const server = http.createServer(async (req, res) => {
 const PORT = process.env.PORT || 3000;
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('Fidel diagnostic server running on port ' + PORT);
+  console.log('Fidel Firestore test server running');
 });
