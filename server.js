@@ -1,246 +1,477 @@
+import http from "node:http";
+import { URL } from "node:url";
+import admin from "firebase-admin";
 
-import http from 'node:http';
-import { initializeApp, cert, getApps } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-
-const ADMIN_UID = 'mbYMqJC4fHUgf1Mf3IhzyEeOa982';
+const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.FIREBASE_API_KEY;
+const ADMIN_UID = "mbYMqJC4fHUgf1Mf3IhzyEeOa982";
 
+const ALLOWED_COLLECTIONS = new Set([
+  "products",
+  "product_images",
+  "branches",
+  "app_settings",
+  "contact_settings",
+  "videos",
+  "honors"
+]);
+
+const MAX_BODY_SIZE = 10 * 1024 * 1024;
+
+let db;
 let firebaseReady = false;
 
 try {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 
-  if (raw) {
-    const serviceAccount = JSON.parse(raw);
-    serviceAccount.private_key =
-      serviceAccount.private_key?.replace(/\\n/g, '\n');
+  if (!raw) throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing");
 
-    initializeApp({
-      credential: cert(serviceAccount)
+  const serviceAccount = JSON.parse(raw);
+
+  if (!admin.apps.length) {
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
     });
-
-    firebaseReady = true;
-    console.log('Firebase Admin initialized');
-  } else {
-    console.error('Firebase service account is missing');
   }
+
+  db = admin.firestore();
+  firebaseReady = true;
+
+  console.log("Firebase Admin initialized");
 } catch (error) {
-  console.error('Firebase initialization failed:', error.message);
+  console.error("Firebase initialization error:", error.message);
 }
 
-const attempts = new Map();
+const loginAttempts = new Map();
 
 function send(res, status, data) {
   res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS"
   });
+
   res.end(JSON.stringify(data));
 }
 
-async function readBody(req) {
-  let body = '';
-  for await (const chunk of req) {
-    body += chunk;
-    if (body.length > 100000) {
-      throw new Error('Request too large');
-    }
-  }
-  return JSON.parse(body || '{}');
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+
+    req.on("data", chunk => {
+      size += chunk.length;
+
+      if (size > MAX_BODY_SIZE) {
+        reject(new Error("Request body is too large"));
+        req.destroy();
+        return;
+      }
+
+      body += chunk.toString("utf8");
+    });
+
+    req.on("end", () => {
+      if (!body) return resolve({});
+
+      try {
+        resolve(JSON.parse(body));
+      } catch {
+        reject(new Error("Invalid JSON"));
+      }
+    });
+
+    req.on("error", reject);
+  });
 }
 
-function rateLimited(req) {
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-  const now = Date.now();
-  const entry = attempts.get(ip);
-
-  if (!entry || now - entry.start > 10 * 60 * 1000) {
-    attempts.set(ip, { start: now, count: 1 });
-    return false;
+function convertValues(value) {
+  if (Array.isArray(value)) {
+    return value.map(convertValues);
   }
 
-  entry.count++;
-  return entry.count > 10;
+  if (value && typeof value === "object") {
+    if (value.__fidelFieldValue === "serverTimestamp") {
+      return admin.firestore.FieldValue.serverTimestamp();
+    }
+
+    if (value.__fidelFieldValue === "delete") {
+      return admin.firestore.FieldValue.delete();
+    }
+
+    const result = {};
+
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = convertValues(item);
+    }
+
+    return result;
+  }
+
+  return value;
+}
+
+function cleanDocument(doc) {
+  return {
+    id: doc.id,
+    ...doc.data()
+  };
+}
+
+function validCollection(name) {
+  return ALLOWED_COLLECTIONS.has(name);
 }
 
 async function verifyAdmin(req) {
-  if (!firebaseReady) throw new Error('SERVER_NOT_READY');
+  const header = req.headers.authorization || "";
 
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ')
-    ? header.substring(7)
-    : '';
+  if (!header.startsWith("Bearer ")) {
+    throw new Error("UNAUTHORIZED");
+  }
 
-  if (!token) throw new Error('TOKEN_REQUIRED');
-
-  const decoded = await getAuth().verifyIdToken(token);
+  const token = header.substring(7);
+  const decoded = await admin.auth().verifyIdToken(token);
 
   if (decoded.uid !== ADMIN_UID) {
-    throw new Error('NOT_ADMIN');
+    throw new Error("FORBIDDEN");
   }
 
   return decoded;
 }
 
-const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    return send(res, 200, { ok: true });
+async function handle(req, res) {
+  if (req.method === "OPTIONS") {
+    return send(res, 204, {});
   }
 
-  const path = new URL(req.url, 'http://localhost').pathname;
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname;
+  const method = req.method;
 
-  if (req.method === 'GET' && path === '/') {
+  if (path === "/health" && method === "GET") {
     return send(res, 200, {
-      status: 'ok',
-      service: 'Fidel API'
-    });
-  }
-
-  if (req.method === 'GET' && path === '/health') {
-    return send(res, 200, {
-      service: 'Fidel API',
+      service: "Fidel API",
       firebaseAdminReady: firebaseReady
     });
   }
 
-  if (req.method === 'POST' && path === '/admin/login') {
-    if (rateLimited(req)) {
-      return send(res, 429, { error: 'TOO_MANY_ATTEMPTS' });
-    }
+  if (!firebaseReady) {
+    return send(res, 503, { error: "Firebase is not ready" });
+  }
 
-    if (!API_KEY || !firebaseReady) {
-      return send(res, 503, { error: 'SERVER_NOT_READY' });
+  // LOGIN
+  if (path === "/admin/login" && method === "POST") {
+    const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const previous = loginAttempts.get(ip);
+
+    if (previous && previous.count >= 10 && now - previous.time < 10 * 60 * 1000) {
+      return send(res, 429, { error: "تعداد تلاش‌ها زیاد است. کمی بعد دوباره تلاش کنید." });
     }
 
     try {
       const body = await readBody(req);
-      const email = String(body.email || '').trim();
-      const password = String(body.password || '');
 
-      if (!email || !password) {
-        return send(res, 400, { error: 'EMAIL_AND_PASSWORD_REQUIRED' });
+      if (!API_KEY) {
+        return send(res, 500, { error: "FIREBASE_API_KEY is missing" });
       }
 
       const response = await fetch(
-        'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' +
-          encodeURIComponent(API_KEY),
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${API_KEY}`,
         {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            email,
-            password,
+            email: body.email,
+            password: body.password,
             returnSecureToken: true
-          }),
-          signal: AbortSignal.timeout(15000)
+          })
         }
       );
 
-      const data = await response.json();
+      const result = await response.json();
 
       if (!response.ok) {
+        loginAttempts.set(ip, {
+          count: (previous?.count || 0) + 1,
+          time: previous?.time || now
+        });
+
         return send(res, 401, {
-          error: 'LOGIN_FAILED',
-          message: data.error?.message || 'Authentication failed'
+          error: result.error?.message || "ورود ناموفق بود"
         });
       }
 
-      const decoded = await getAuth().verifyIdToken(data.idToken);
-
-      if (decoded.uid !== ADMIN_UID) {
-        return send(res, 403, { error: 'NOT_ADMIN' });
+      if (result.localId !== ADMIN_UID) {
+        return send(res, 403, { error: "این حساب اجازه ورود به پنل مدیریت را ندارد." });
       }
 
-      return send(res, 200, {
-        success: true,
-        uid: decoded.uid,
-        idToken: data.idToken,
-        refreshToken: data.refreshToken,
-        expiresIn: data.expiresIn
-      });
+      loginAttempts.delete(ip);
 
+      return send(res, 200, {
+        idToken: result.idToken,
+        refreshToken: result.refreshToken,
+        expiresIn: result.expiresIn,
+        localId: result.localId
+      });
     } catch (error) {
-      console.error('Login error:', error.message);
-      return send(res, 500, { error: 'LOGIN_SERVER_ERROR' });
+      return send(res, 400, { error: error.message });
     }
   }
 
-  if (req.method === 'POST' && path === '/admin/refresh') {
-    if (!API_KEY || !firebaseReady) {
-      return send(res, 503, { error: 'SERVER_NOT_READY' });
-    }
-
+  // REFRESH TOKEN
+  if (path === "/admin/refresh" && method === "POST") {
     try {
       const body = await readBody(req);
-      const refreshToken = String(body.refreshToken || '');
 
-      if (!refreshToken) {
-        return send(res, 400, { error: 'REFRESH_TOKEN_REQUIRED' });
+      if (!API_KEY || !body.refreshToken) {
+        return send(res, 400, { error: "Refresh token is required" });
       }
 
       const response = await fetch(
-        'https://securetoken.googleapis.com/v1/token?key=' +
-          encodeURIComponent(API_KEY),
+        `https://securetoken.googleapis.com/v1/token?key=${API_KEY}`,
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded'
-          },
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            refresh_token: refreshToken
-          }),
-          signal: AbortSignal.timeout(15000)
+            grant_type: "refresh_token",
+            refresh_token: body.refreshToken
+          })
         }
       );
 
-      const data = await response.json();
+      const result = await response.json();
 
       if (!response.ok) {
-        return send(res, 401, { error: 'REFRESH_FAILED' });
+        return send(res, 401, {
+          error: result.error?.message || "Refresh failed"
+        });
       }
 
-      const decoded = await getAuth().verifyIdToken(data.id_token);
+      const decoded = await admin.auth().verifyIdToken(result.id_token);
 
       if (decoded.uid !== ADMIN_UID) {
-        return send(res, 403, { error: 'NOT_ADMIN' });
+        return send(res, 403, { error: "Forbidden" });
       }
 
       return send(res, 200, {
-        success: true,
-        uid: decoded.uid,
-        idToken: data.id_token,
-        refreshToken: data.refresh_token,
-        expiresIn: data.expires_in
+        idToken: result.id_token,
+        refreshToken: result.refresh_token,
+        expiresIn: result.expires_in,
+        localId: result.user_id
       });
-
     } catch (error) {
-      console.error('Refresh error:', error.message);
-      return send(res, 500, { error: 'REFRESH_SERVER_ERROR' });
+      return send(res, 401, { error: error.message });
     }
   }
 
-  if (req.method === 'GET' && path === '/admin/me') {
+  // PASSWORD RESET
+  if (path === "/admin/password-reset" && method === "POST") {
     try {
-      const user = await verifyAdmin(req);
-      return send(res, 200, {
-        authenticated: true,
-        uid: user.uid
-      });
+      const body = await readBody(req);
+
+      const response = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${API_KEY}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            requestType: "PASSWORD_RESET",
+            email: body.email
+          })
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        return send(res, 400, {
+          error: result.error?.message || "Password reset failed"
+        });
+      }
+
+      return send(res, 200, { success: true });
     } catch (error) {
-      return send(res, 401, { error: 'UNAUTHORIZED' });
+      return send(res, 400, { error: error.message });
     }
   }
 
-  return send(res, 404, { error: 'NOT_FOUND' });
+  // ALL OTHER ADMIN ROUTES REQUIRE AUTHENTICATION
+  try {
+    await verifyAdmin(req);
+  } catch (error) {
+    const status = error.message === "FORBIDDEN" ? 403 : 401;
+    return send(res, status, { error: error.message });
+  }
+
+  if (path === "/admin/me" && method === "GET") {
+    return send(res, 200, {
+      uid: ADMIN_UID,
+      authorized: true
+    });
+  }
+
+  // BATCH OPERATIONS
+  if (path === "/batch" && method === "POST") {
+    try {
+      const body = await readBody(req);
+      const operations = body.operations;
+
+      if (!Array.isArray(operations) || operations.length === 0 || operations.length > 450) {
+        return send(res, 400, { error: "Invalid batch operations" });
+      }
+
+      const batch = db.batch();
+
+      for (const operation of operations) {
+        const { type, collection, id, data, merge } = operation;
+
+        if (!validCollection(collection) || !id || typeof id !== "string") {
+          return send(res, 400, { error: "Invalid batch path" });
+        }
+
+        const ref = db.collection(collection).doc(id);
+
+        if (type === "set") {
+          batch.set(ref, convertValues(data || {}), { merge: merge !== false });
+        } else if (type === "delete") {
+          batch.delete(ref);
+        } else {
+          return send(res, 400, { error: "Unsupported batch operation" });
+        }
+      }
+
+      await batch.commit();
+      return send(res, 200, { success: true });
+    } catch (error) {
+      return send(res, 400, { error: error.message });
+    }
+  }
+
+  // DATA ROUTES
+  if (!path.startsWith("/data/")) {
+    return send(res, 404, { error: "Route not found" });
+  }
+
+  const parts = path.split("/").filter(Boolean);
+  const collection = parts[1];
+  const docId = parts[2];
+  const subcollection = parts[3];
+  const subDocId = parts[4];
+
+  if (!validCollection(collection)) {
+    return send(res, 403, { error: "Collection not allowed" });
+  }
+
+  try {
+    // GET COLLECTION
+    if (parts.length === 2 && method === "GET") {
+      const snapshot = await db.collection(collection).get();
+
+      return send(res, 200, {
+        documents: snapshot.docs.map(cleanDocument)
+      });
+    }
+
+    // CREATE DOCUMENT WITH AUTO ID
+    if (parts.length === 2 && method === "POST") {
+      const body = await readBody(req);
+      const ref = await db.collection(collection).add(convertValues(body));
+
+      return send(res, 201, { id: ref.id });
+    }
+
+    if (!docId) {
+      return send(res, 400, { error: "Document ID required" });
+    }
+
+    const docRef = db.collection(collection).doc(docId);
+
+    // GET SUBCOLLECTION
+    if (parts.length === 4 && method === "GET") {
+      if (collection !== "product_images" || subcollection !== "images") {
+        return send(res, 403, { error: "Subcollection not allowed" });
+      }
+
+      const snapshot = await docRef
+        .collection("images")
+        .orderBy("sortOrder")
+        .get();
+
+      return send(res, 200, {
+        documents: snapshot.docs.map(cleanDocument)
+      });
+    }
+
+    // GET / SET / DELETE SUBCOLLECTION DOCUMENT
+    if (parts.length === 5) {
+      if (collection !== "product_images" || subcollection !== "images" || !subDocId) {
+        return send(res, 403, { error: "Subcollection not allowed" });
+      }
+
+      const imageRef = docRef.collection("images").doc(subDocId);
+
+      if (method === "GET") {
+        const snap = await imageRef.get();
+        if (!snap.exists) return send(res, 404, { error: "Not found" });
+        return send(res, 200, cleanDocument(snap));
+      }
+
+      if (method === "PUT" || method === "PATCH") {
+        const body = await readBody(req);
+        await imageRef.set(convertValues(body), { merge: method === "PATCH" });
+        return send(res, 200, { success: true });
+      }
+
+      if (method === "DELETE") {
+        await imageRef.delete();
+        return send(res, 200, { success: true });
+      }
+    }
+
+    // GET DOCUMENT
+    if (parts.length === 3 && method === "GET") {
+      const snap = await docRef.get();
+
+      if (!snap.exists) {
+        return send(res, 404, { error: "Document not found" });
+      }
+
+      return send(res, 200, cleanDocument(snap));
+    }
+
+    // CREATE OR UPDATE DOCUMENT
+    if (parts.length === 3 && (method === "PUT" || method === "PATCH")) {
+      const body = await readBody(req);
+
+      await docRef.set(convertValues(body), {
+        merge: method === "PATCH"
+      });
+
+      return send(res, 200, { success: true });
+    }
+
+    // DELETE DOCUMENT
+    if (parts.length === 3 && method === "DELETE") {
+      await docRef.delete();
+      return send(res, 200, { success: true });
+    }
+
+    return send(res, 404, { error: "Route not found" });
+  } catch (error) {
+    console.error("API error:", error);
+    return send(res, 500, { error: error.message || "Internal server error" });
+  }
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(error => {
+    console.error("Request error:", error);
+    send(res, 500, { error: "Internal server error" });
+  });
 });
 
-const PORT = process.env.PORT || 3000;
-
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, "0.0.0.0", () => {
   console.log(`Fidel API running on port ${PORT}`);
 });
